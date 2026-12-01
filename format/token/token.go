@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -161,6 +162,25 @@ func NewCommand(nid id.ID, created utc.UTC) (*Token, error) {
 	return res, nil
 }
 
+// maxNIDs is the maximum number of node IDs a content read token holds.
+const maxNIDs = 16
+
+// NewQRead creates a content read token for the content with the given ID. A read token grants read access to a
+// replicated draft. The node IDs name nodes that serve it. The bytes identify the draft and are opaque to this package.
+func NewQRead(qid id.ID, nids []id.ID, bts []byte) (*Token, error) {
+	res := &Token{
+		Code:  QRead,
+		Bytes: bts,
+		QID:   qid,
+		NIDs:  append([]id.ID(nil), nids...),
+	}
+	if err := res.Validate(); err != nil {
+		return nil, errors.E("init content read token", errors.K.Invalid, err)
+	}
+	res.MakeString()
+	return res, nil
+}
+
 // Created returns the creation time of a command token, with millisecond precision. It returns the zero time for any
 // other token type.
 func (t *Token) Created() utc.UTC {
@@ -218,6 +238,7 @@ const (
 	LocalFile         // node ID, content ID, bytes = hash(offering + presentation + format + start + end)
 	Job               // node ID, allocation ID, bytes = index
 	Command           // node ID, bytes = creation time (8 bytes, ms) + random bytes
+	QRead             // content ID, node IDs, bytes = identification of a replicated draft
 )
 
 const prefixLen = 4
@@ -233,6 +254,7 @@ var prefixToCode = map[string]Code{
 	"tlf_": LocalFile,
 	"tjob": Job,
 	"tcmd": Command,
+	"tqr_": QRead,
 }
 var codeToName = map[Code]string{
 	UNKNOWN:      "unknown",
@@ -244,6 +266,7 @@ var codeToName = map[Code]string{
 	LocalFile:    "local file",
 	Job:          "allocated job",
 	Command:      "command",
+	QRead:        "content read token",
 }
 
 // NOTE: 5 char prefix - 2 underscores!
@@ -302,8 +325,9 @@ func init() {
 type Token struct {
 	Code         Code
 	Bytes        []byte
-	QID          id.ID // content ID
-	NID          id.ID // node ID of insertion point node
+	QID          id.ID   // content ID
+	NID          id.ID   // node ID of insertion point node
+	NIDs         []id.ID // node IDs of a content read token
 	AllocationID id.ID
 	Scheme       encryption.Scheme // encryption scheme
 	Flags        byte              // misc flags
@@ -349,6 +373,27 @@ func (t *Token) MakeString() string {
 		off += copy(b[off:], t.QID)
 		off += binary.PutUvarint(b[off:], uint64(len(t.NID)))
 		off += copy(b[off:], t.NID)
+		off += binary.PutUvarint(b[off:], uint64(len(t.Bytes)))
+		off += copy(b[off:], t.Bytes)
+	case QRead:
+		// prefix + base58(uvarint(len(QID) | QID |
+		//                 uvarint(len(NIDs)) | (uvarint(len(NID)) | NID)... |
+		//                 uvarint(len(RAND_BYTES) | RAND_BYTES)
+		// the random bytes come last, so that two read tokens of the same content and nodes differ at their end
+		n := byteutil.LenUvarInt(uint64(len(t.QID))) + len(t.QID) + byteutil.LenUvarInt(uint64(len(t.NIDs)))
+		for _, nid := range t.NIDs {
+			n += byteutil.LenUvarInt(uint64(len(nid))) + len(nid)
+		}
+		n += byteutil.LenUvarInt(uint64(len(t.Bytes))) + len(t.Bytes)
+		b = make([]byte, n)
+		off := 0
+		off += binary.PutUvarint(b[off:], uint64(len(t.QID)))
+		off += copy(b[off:], t.QID)
+		off += binary.PutUvarint(b[off:], uint64(len(t.NIDs)))
+		for _, nid := range t.NIDs {
+			off += binary.PutUvarint(b[off:], uint64(len(nid)))
+			off += copy(b[off:], nid)
+		}
 		off += binary.PutUvarint(b[off:], uint64(len(t.Bytes)))
 		off += copy(b[off:], t.Bytes)
 	case QPartWrite:
@@ -465,6 +510,7 @@ func (t *Token) Equal(o *Token) bool {
 		bytes.Equal(t.Bytes, o.Bytes) &&
 		t.QID.Equal(o.QID) &&
 		t.NID.Equal(o.NID) &&
+		slices.EqualFunc(t.NIDs, o.NIDs, id.ID.Equal) &&
 		t.AllocationID.Equal(o.AllocationID) &&
 		t.Scheme == o.Scheme &&
 		t.Flags == o.Flags
@@ -485,7 +531,7 @@ func (t *Token) Describe() string {
 
 	add("type:   " + t.Code.Describe())
 	add("bytes:  0x" + hex.EncodeToString(t.Bytes))
-	if t.Code == QWrite || t.Code == LocalFile {
+	if t.Code == QWrite || t.Code == LocalFile || t.Code == QRead {
 		add("qid:    " + t.QID.String())
 	}
 	if t.Code == Job {
@@ -493,6 +539,11 @@ func (t *Token) Describe() string {
 	}
 	if t.Code == QWrite || t.Code == LRO || t.Code == LocalFile || t.Code == Job || t.Code == Command {
 		add("nid:    " + t.NID.String())
+	}
+	if t.Code == QRead {
+		for _, nid := range t.NIDs {
+			add("nid:    " + nid.String())
+		}
 	}
 	if t.Code == Command {
 		add("time:   " + t.Created().String())
@@ -533,6 +584,23 @@ func (t *Token) Validate() (err error) {
 		}
 		return nil
 
+	case QRead:
+		if err = t.QID.AssertCode(id.Q); err != nil {
+			return e("reason", "invalid qid", "err", err)
+		}
+		if len(t.NIDs) == 0 || len(t.NIDs) > maxNIDs {
+			return e("reason", "invalid number of node ids", "count", len(t.NIDs), "max", maxNIDs)
+		}
+		for _, nid := range t.NIDs {
+			if err = nid.AssertCode(id.QNode); err != nil {
+				return e("reason", "invalid node id", "err", err)
+			}
+		}
+		if len(t.Bytes) == 0 {
+			return e("reason", "no bytes")
+		}
+		return nil
+
 	default:
 	}
 	if t.Code == QWrite {
@@ -569,6 +637,8 @@ func Generate(code Code) *Token {
 		t, _ = NewJob(id.Generate(id.QNode), id.Generate(id.Allocation), rand.Int())
 	case Command:
 		t, _ = NewCommand(id.Generate(id.QNode), utc.Now())
+	case QRead:
+		t, _ = NewQRead(id.Generate(id.Q), []id.ID{id.Generate(id.QNode)}, byteutil.RandomBytes(16))
 	}
 	return t
 }
@@ -661,6 +731,33 @@ func Parse(s string) (*Token, error) {
 		// tq__ (as long as the qwPrefix hack is in use)
 		res.MakeString()
 		return res, nil
+	case QRead:
+		// prefix + base58(uvarint(len(QID) | QID |
+		//                 uvarint(len(NIDs)) | (uvarint(len(NID)) | NID)... |
+		//                 uvarint(len(RAND_BYTES) | RAND_BYTES)
+		res := &Token{Code: code}
+		r := bytes.NewReader(dec)
+		res.QID, err = decodeBytes(r)
+		if err != nil {
+			return nil, e(err, "reason", "invalid qid")
+		}
+		res.NIDs, err = decodeNIDs(r)
+		if err != nil {
+			return nil, e(err)
+		}
+		res.Bytes, err = decodeBytes(r)
+		if err != nil {
+			return nil, e(err, "reason", "invalid rand bytes")
+		}
+		if r.Len() > 0 {
+			return nil, e("reason", "trailing bytes", "count", r.Len())
+		}
+		err = res.Validate()
+		if err != nil {
+			return nil, e(err)
+		}
+		res.MakeString()
+		return res, nil
 	case QPartWrite:
 		// prefix + base58(byte(SCHEME) | byte(FLAGS) |
 		//                 uvarint(len(RAND_BYTES) | RAND_BYTES)
@@ -685,6 +782,23 @@ func Parse(s string) (*Token, error) {
 		return res, nil
 	}
 	return nil, e("reason", "unknown code", "code", code)
+}
+
+// decodeNIDs decodes the node IDs of a content read token.
+func decodeNIDs(r *bytes.Reader) ([]id.ID, error) {
+	n, err := binary.ReadUvarint(r)
+	if err != nil || n == 0 || n > maxNIDs {
+		return nil, errors.E("decode node ids", errors.K.Invalid, err, "reason", "invalid count", "count", n)
+	}
+	var res []id.ID
+	for i := uint64(0); i < n; i++ {
+		nid, err := decodeBytes(r)
+		if err != nil {
+			return nil, errors.E("decode node ids", errors.K.Invalid, err, "reason", "invalid nid", "index", i)
+		}
+		res = append(res, nid)
+	}
+	return res, nil
 }
 
 func decodeBytes(r *bytes.Reader) ([]byte, error) {
