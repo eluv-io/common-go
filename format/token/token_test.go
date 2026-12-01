@@ -60,6 +60,53 @@ func TestConversion(t *testing.T) {
 	testConversion(t, lrot, token.LRO, "tlro")
 	testConversion(t, jobt, token.Job, "tjob")
 	testConversion(t, token.Generate(token.Command), token.Command, "tcmd")
+	testConversion(t, token.Generate(token.QRead), token.QRead, "tqr_")
+}
+
+func TestQRead(t *testing.T) {
+	nid2 := id.MustParse("inod2pH7Fr4cjH2tgvvf7bGsjBiWkkHn")
+	bts := bytes.Repeat([]byte{7}, 33)
+	tok, err := token.NewQRead(qid, []id.ID{nid, nid2}, bts)
+	require.NoError(t, err)
+	require.True(t, tok.NIDs[0].Equal(nid))
+	require.Len(t, tok.NIDs, 2)
+	require.True(t, tok.NIDs[1].Equal(nid2))
+
+	decoded, err := token.QRead.FromString(tok.String())
+	require.NoError(t, err)
+	require.True(t, tok.Equal(decoded))
+	require.True(t, decoded.QID.Equal(qid))
+	require.Equal(t, bts, decoded.Bytes)
+	require.Len(t, decoded.NIDs, 2)
+	require.True(t, decoded.NIDs[1].Equal(nid2))
+
+	// one node only
+	single, err := token.NewQRead(qid, []id.ID{nid}, bts)
+	require.NoError(t, err)
+	decoded, err = token.Parse(single.String())
+	require.NoError(t, err)
+	require.Len(t, decoded.NIDs, 1)
+	require.False(t, single.Equal(tok))
+
+	_, err = token.NewQRead(qid, nil, bts)
+	require.Error(t, err)
+	_, err = token.NewQRead(qid, []id.ID{qid}, bts)
+	require.Error(t, err)
+	_, err = token.NewQRead(nid, []id.ID{nid}, bts)
+	require.Error(t, err)
+	_, err = token.NewQRead(qid, []id.ID{nid}, nil)
+	require.Error(t, err)
+
+	// read tokens of the same content and nodes differ at their end, where the random bytes are
+	other, err := token.NewQRead(qid, []id.ID{nid, nid2}, bytes.Repeat([]byte{8}, 33))
+	require.NoError(t, err)
+	require.NotEqual(t, tok.String()[len(tok.String())-8:], other.String()[len(other.String())-8:])
+
+	// a write token's encoding is not a valid read token
+	w, err := token.NewObject(token.QWrite, qid, nid, bts...)
+	require.NoError(t, err)
+	_, err = token.Parse("tqr_" + w.String()[5:])
+	require.Error(t, err)
 }
 
 func TestCommand(t *testing.T) {
